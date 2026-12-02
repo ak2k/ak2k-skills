@@ -19,8 +19,8 @@
 let
   # Renovate refreshes both hashes on every msgvault bump by running
   # `nix run .#msgvault-update-hashes` (see renovate.json).
-  webHash = "sha256-X9YLzi+iODzkuZZqo1rHqDM2dT2XIrWX1Az/njwmAZk=";
-  vendorHash = "sha256-ZC3/LEAduWBG5gHxBVIMHSj6jJRd0hm1Mvv5gA+d+ws=";
+  webHash = "sha256-SVEc37MYwyLe1mDz52d3THOJhGnRG1eeT904VID3U2k=";
+  vendorHash = "sha256-P/CFLeath/MUCO2BLm+3W32sewNL7wLw2ailHDr2wvM=";
 
   # The web UI that `msgvault serve` embeds; without it the binary carries
   # only a stub and answers 404 at `/`. Fixed-output so bun can fetch from
@@ -73,8 +73,11 @@ buildGoLatestModule {
   inherit src version vendorHash;
   proxyVendor = true;
 
-  # `repair-attachments` re-extracts attachments from stored raw MIME; it has
-  # no upstream equivalent. Every msgvault bump must rebase this patch.
+  # `repair-attachments` re-extracts attachments from stored raw MIME for
+  # every message archived in a date range, with a dry run by default.
+  # Upstream's `repair-derived --attachment-message` repairs one Gmail message
+  # per call, skips empty attachments, and refuses a blob behind an unreadable
+  # pack. Every msgvault bump must rebase this patch.
   patches = [ ./patches/repair-attachments.patch ];
 
   subPackages = [ "cmd/msgvault" ];
