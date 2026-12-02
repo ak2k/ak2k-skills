@@ -1,16 +1,20 @@
 diff --git a/cmd/msgvault/cmd/repair_attachments.go b/cmd/msgvault/cmd/repair_attachments.go
 new file mode 100644
-index 0000000..3187fe6
+index 0000000..8be0cd9
 --- /dev/null
 +++ b/cmd/msgvault/cmd/repair_attachments.go
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,540 @@
 +package cmd
 +
 +import (
 +	"context"
++	"crypto/sha256"
++	"encoding/hex"
 +	"errors"
 +	"fmt"
 +	"io"
++	"os"
++	"path/filepath"
 +	"time"
 +
 +	"github.com/spf13/cobra"
@@ -38,12 +42,16 @@ index 0000000..3187fe6
 +	Long: `Re-parse the stored raw MIME of every message archived between --since
 +and --until (UTC dates, both inclusive, matched against the time msgvault
 +archived the message, not its sent date) and restore each attachment whose
-+row is missing or whose stored file can no longer be read.
++row is missing or whose stored file can no longer be read. Each message is
++restored whole or not at all: its rows and attachment count change only when
++every lost attachment of the message is restored, and the count is then
++recomputed from its rows.
 +
 +The default is a read-only report that neither upgrades nor migrates the
 +archive. Pass --apply to write the attachment files and rows and refresh the
-+analytics cache. The command runs against the local SQLite archive only and
-+fails while a daemon owns it.`,
++analytics cache. The command runs against the local SQLite archive only: it
++fails while a daemon owns it, and refuses a selected remote unless --local is
++passed.`,
 +	Args: cobra.NoArgs,
 +	RunE: func(cmd *cobra.Command, args []string) error {
 +		since, err := time.Parse(attachmentRepairDateLayout, repairAttachmentsSince)
@@ -63,13 +71,10 @@ index 0000000..3187fe6
 +}
 +
 +type plannedAttachmentRepair struct {
-+	messageID  int64
++	message    store.MessageIdentityGuard
 +	attachment mime.Attachment
 +	// rowExists marks a surviving row whose file cannot be read.
 +	rowExists bool
-+	// unkeyedRow marks a match on a row stored without a source part key;
-+	// writing the key can insert a second row beside it.
-+	unkeyedRow bool
 +}
 +
 +type attachmentRepairPlan struct {
@@ -92,10 +97,14 @@ index 0000000..3187fe6
 +		return errors.New("configuration is unavailable")
 +	}
 +	cfg := state.cfg
++	if IsRemoteMode(state) {
++		return errors.New("repair-attachments is local-only; run it on the archive host, " +
++			"or pass --local to select this machine's local archive intentionally")
++	}
 +	if store.IsPostgresURL(cfg.DatabaseDSN()) {
 +		return errors.New("repair-attachments supports SQLite archives only")
 +	}
-+	st, cleanup, err := openAttachmentRepairStore(state, apply)
++	st, cleanup, err := openAttachmentRepairStore(ctx, state, apply)
 +	if err != nil {
 +		return err
 +	}
@@ -125,47 +134,46 @@ index 0000000..3187fe6
 +			"\nDry run: nothing was written. Re-run with --apply to restore.")
 +		return errors.Join(append(failures, err)...)
 +	}
-+	restored := 0
 +	if len(plan.repairs) == 0 {
 +		if _, err := fmt.Fprintln(out, "Nothing to repair."); err != nil {
 +			failures = append(failures, err)
 +		}
 +	}
-+	for _, repair := range plan.repairs {
++	restored, restoredMessages, failedMessages := 0, 0, 0
++	for start := 0; start < len(plan.repairs); {
++		end := start + 1
++		for end < len(plan.repairs) && plan.repairs[end].message == plan.repairs[start].message {
++			end++
++		}
++		message := plan.repairs[start].message
 +		if err := ctx.Err(); err != nil {
 +			failures = append(failures, err)
 +			break
 +		}
-+		att := repair.attachment
-+		write, err := storeRepairedAttachment(cfg.AttachmentsDir(), &att)
-+		if err == nil && write.StoragePath == "" {
-+			err = errors.New("attachment file was not stored")
-+		}
++		writes, err := restoreMessageAttachmentFiles(
++			ctx, st, blobs, cfg.AttachmentsDir(), plan.repairs[start:end])
 +		if err == nil {
-+			if repair.unkeyedRow {
-+				write.SourcePartKey = ""
-+			}
-+			err = st.UpsertAttachmentRecordWithStats(ctx, repair.messageID, write, true)
++			err = st.RestoreMIMEAttachmentRecordsContext(ctx, message, writes)
 +		}
-+		if err == nil && !attachmentBlobReadable(ctx, blobs, write.ContentHash) {
-+			err = dropDeadPackEntry(ctx, st, blobs, write.ContentHash)
-+		}
++		start = end
 +		if err != nil {
-+			failures = append(failures, fmt.Errorf("message %d part %q: %w",
-+				repair.messageID, repair.attachment.PartKey, err))
++			failedMessages++
++			failures = append(failures, fmt.Errorf("message %d: %w", message.ID, err))
 +			continue
 +		}
-+		restored++
++		restored += len(writes)
++		restoredMessages++
 +	}
 +	if len(plan.repairs) > 0 {
-+		if _, err := fmt.Fprintf(out, "Restored %d attachment(s).\n", restored); err != nil {
++		if _, err := fmt.Fprintf(out,
++			"Restored %d attachment(s) in %d message(s); %d message(s) failed.\n",
++			restored, restoredMessages, failedMessages); err != nil {
 +			failures = append(failures, err)
 +		}
 +	}
-+	// Rows can commit even when their blob then fails to verify, and an earlier
-+	// run's refresh may have failed; the rebuild is a no-op when the cache is
-+	// current.
-+	if err := rebuildCacheAfterWrite(cfg.DatabaseDSN(), state); err != nil {
++	// An earlier run's refresh may have failed; the rebuild is a no-op when the
++	// cache is current.
++	if err := rebuildCacheAfterWrite(ctx, cfg.DatabaseDSN(), state); err != nil {
 +		failures = append(failures, err)
 +	}
 +	if len(failures) > 0 {
@@ -175,14 +183,50 @@ index 0000000..3187fe6
 +	return nil
 +}
 +
++// restoreMessageAttachmentFiles publishes and verifies the files of one
++// message's repairs and returns their row writes. Rows are written afterwards
++// in one transaction by RestoreMIMEAttachmentRecordsContext, the same store
++// call repair-derived uses, so a message either gets every row and a count
++// recomputed from its rows, or none of them.
++func restoreMessageAttachmentFiles(
++	ctx context.Context,
++	st *store.Store,
++	blobs *attachmentstore.Store,
++	attachmentsDir string,
++	repairs []plannedAttachmentRepair,
++) ([]store.AttachmentWrite, error) {
++	writes := make([]store.AttachmentWrite, 0, len(repairs))
++	for _, repair := range repairs {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		att := repair.attachment
++		write, err := storeRepairedAttachment(attachmentsDir, &att)
++		if err == nil && write.StoragePath == "" {
++			err = errors.New("attachment file was not stored")
++		}
++		if err == nil {
++			err = verifyLooseAttachmentFile(attachmentsDir, write)
++		}
++		if err == nil {
++			err = dropDeadPackEntry(ctx, st, blobs, write.ContentHash)
++		}
++		if err != nil {
++			return nil, fmt.Errorf("part %q: %w", att.PartKey, err)
++		}
++		writes = append(writes, write)
++	}
++	return writes, nil
++}
++
 +// openAttachmentRepairStore takes the write-owner lock in both modes, so a dry
 +// run also refuses while a daemon owns the archive, but only --apply may
 +// initialize or migrate the schema.
-+func openAttachmentRepairStore(state *invocation, apply bool) (*store.Store, func(), error) {
++func openAttachmentRepairStore(ctx context.Context, state *invocation, apply bool) (*store.Store, func(), error) {
 +	if apply {
-+		return openWritableStoreAndInitForInvocation(state)
++		return openWritableStoreAndInitForInvocation(ctx, state)
 +	}
-+	release, err := acquireDirectSQLiteWriteLock(state.cfg, state)
++	release, err := acquireDirectSQLiteWriteLock(ctx, state.cfg, state)
 +	if err != nil {
 +		return nil, nil, err
 +	}
@@ -228,31 +272,43 @@ index 0000000..3187fe6
 +	return rows.Close()
 +}
 +
-+// dropDeadPackEntry lets the restored loose copy serve a blob whose pack can no
++// verifyLooseAttachmentFile checks the stored file directly: the attachment
++// store resolves a hash only once a row references it, and the rows are not
++// written until every file of the message checks out.
++func verifyLooseAttachmentFile(attachmentsDir string, write store.AttachmentWrite) error {
++	f, err := os.Open(filepath.Join(attachmentsDir, filepath.FromSlash(write.StoragePath)))
++	if err != nil {
++		return fmt.Errorf("read restored attachment %s: %w", write.ContentHash, err)
++	}
++	defer func() { _ = f.Close() }()
++	h := sha256.New()
++	if _, err := io.Copy(h, f); err != nil {
++		return fmt.Errorf("read restored attachment %s: %w", write.ContentHash, err)
++	}
++	if !store.AttachmentContentHashesEqual(hex.EncodeToString(h.Sum(nil)), write.ContentHash) {
++		return fmt.Errorf("restored attachment %s does not match its hash", write.ContentHash)
++	}
++	return nil
++}
++
++// dropDeadPackEntry lets the verified loose copy serve a blob whose pack can no
 +// longer be read: the catalog serves a pack index entry in preference to a
-+// loose file, and the loose copy was written against the expected hash.
++// loose file.
 +func dropDeadPackEntry(
 +	ctx context.Context,
 +	st *store.Store,
 +	blobs *attachmentstore.Store,
 +	hash string,
 +) error {
-+	unreadable := fmt.Errorf("attachment %s still cannot be read after the restore", hash)
-+	if err := ctx.Err(); err != nil {
-+		return errors.Join(unreadable, err)
-+	}
-+	entry, err := st.GetAttachmentPackEntry(hash)
++	entry, err := st.GetAttachmentPackEntry(ctx, hash)
 +	if err != nil {
-+		return errors.Join(unreadable, err)
++		return err
 +	}
-+	if entry == nil {
-+		return unreadable
++	if entry == nil || attachmentBlobReadable(ctx, blobs, hash) {
++		return nil
 +	}
 +	if err := st.DeletePackIndexEntryContext(ctx, hash); err != nil {
-+		return errors.Join(unreadable, err)
-+	}
-+	if !attachmentBlobReadable(ctx, blobs, hash) {
-+		return unreadable
++		return fmt.Errorf("attachment %s is in a pack that cannot be read: %w", hash, err)
 +	}
 +	return nil
 +}
@@ -292,12 +348,13 @@ index 0000000..3187fe6
 +	blobs *attachmentstore.Store,
 +	from, to time.Time,
 +) (*attachmentRepairPlan, error) {
-+	messageIDs, err := listMIMEMessagesArchivedBetween(ctx, st, from, to)
++	messages, err := listMIMEMessagesArchivedBetween(ctx, st, from, to)
 +	if err != nil {
 +		return nil, err
 +	}
-+	plan := &attachmentRepairPlan{messages: len(messageIDs)}
-+	for _, messageID := range messageIDs {
++	plan := &attachmentRepairPlan{messages: len(messages)}
++	for _, message := range messages {
++		messageID := message.ID
 +		if err := ctx.Err(); err != nil {
 +			return nil, err
 +		}
@@ -307,10 +364,13 @@ index 0000000..3187fe6
 +			continue
 +		}
 +		parsed, err := mime.Parse(raw)
-+		if err != nil {
++		// A partial parse cannot show which parts are lost, so repair-derived
++		// refuses it too.
++		if err != nil || parsed.Incomplete {
 +			plan.rawMIMEFailures++
 +			continue
 +		}
++		parsed.OmitNULIdentities()
 +		if len(parsed.Attachments) == 0 {
 +			continue
 +		}
@@ -319,7 +379,7 @@ index 0000000..3187fe6
 +			return nil, err
 +		}
 +		for _, att := range parsed.Attachments {
-+			row, unkeyed, found := matchAttachmentRepairRow(rows, att)
++			row, found := matchAttachmentRepairRow(rows, att)
 +			if found && attachmentBlobReadable(ctx, blobs, row.contentHash) {
 +				continue
 +			}
@@ -329,10 +389,9 @@ index 0000000..3187fe6
 +				continue
 +			}
 +			plan.repairs = append(plan.repairs, plannedAttachmentRepair{
-+				messageID:  messageID,
++				message:    message,
 +				attachment: att,
 +				rowExists:  found,
-+				unkeyedRow: unkeyed,
 +			})
 +		}
 +	}
@@ -343,9 +402,9 @@ index 0000000..3187fe6
 +	ctx context.Context,
 +	st *store.Store,
 +	from, to time.Time,
-+) ([]int64, error) {
++) ([]store.MessageIdentityGuard, error) {
 +	rows, err := st.DB().QueryContext(ctx, st.Rebind(`
-+		SELECT m.id
++		SELECT m.id, m.source_id, m.source_message_id
 +		FROM messages m
 +		JOIN message_raw mr ON mr.message_id = m.id AND mr.raw_format = 'mime'
 +		WHERE m.archived_at >= ? AND m.archived_at < ?
@@ -355,15 +414,15 @@ index 0000000..3187fe6
 +		return nil, fmt.Errorf("list messages archived in window: %w", err)
 +	}
 +	defer func() { _ = rows.Close() }()
-+	var ids []int64
++	var messages []store.MessageIdentityGuard
 +	for rows.Next() {
-+		var id int64
-+		if err := rows.Scan(&id); err != nil {
-+			return nil, fmt.Errorf("scan archived message id: %w", err)
++		var m store.MessageIdentityGuard
++		if err := rows.Scan(&m.ID, &m.SourceID, &m.SourceMessageID); err != nil {
++			return nil, fmt.Errorf("scan archived message: %w", err)
 +		}
-+		ids = append(ids, id)
++		messages = append(messages, m)
 +	}
-+	return ids, rows.Err()
++	return messages, rows.Err()
 +}
 +
 +// archiveTimeArg matches SQLite's CURRENT_TIMESTAMP text layout, which is how
@@ -402,20 +461,20 @@ index 0000000..3187fe6
 +func matchAttachmentRepairRow(
 +	rows []attachmentRepairRow,
 +	att mime.Attachment,
-+) (row attachmentRepairRow, unkeyed, found bool) {
++) (row attachmentRepairRow, found bool) {
 +	if att.PartKey != "" {
 +		for _, r := range rows {
 +			if r.sourcePartKey == att.PartKey {
-+				return r, false, true
++				return r, true
 +			}
 +		}
 +	}
 +	for _, r := range rows {
-+		if r.sourcePartKey == "" && r.contentHash == att.ContentHash {
-+			return r, true, true
++		if r.sourcePartKey == "" && store.AttachmentContentHashesEqual(r.contentHash, att.ContentHash) {
++			return r, true
 +		}
 +	}
-+	return attachmentRepairRow{}, false, false
++	return attachmentRepairRow{}, false
 +}
 +
 +// attachmentBlobReadable reads the whole blob through the attachment store, so
@@ -470,7 +529,7 @@ index 0000000..3187fe6
 +			reason = "file unreadable"
 +		}
 +		_, _ = fmt.Fprintf(out, "  message %d: %q (%s)\n",
-+			repair.messageID, repair.attachment.Filename, reason)
++			repair.message.ID, repair.attachment.Filename, reason)
 +	}
 +}
 +
@@ -485,21 +544,24 @@ index 0000000..3187fe6
 +	_ = repairAttachmentsCmd.MarkFlagRequired("until")
 +	rootCmd.AddCommand(repairAttachmentsCmd)
 +}
-diff --git a/cmd/msgvault/cmd/repair_attachments_test.go b/cmd/msgvault/cmd/repair_attachments_test.go
+diff --git a/cmd/msgvault/cmd/repair_attachments_local_test.go b/cmd/msgvault/cmd/repair_attachments_local_test.go
 new file mode 100644
-index 0000000..f163d53
+index 0000000..c360d46
 --- /dev/null
-+++ b/cmd/msgvault/cmd/repair_attachments_test.go
-@@ -0,0 +1,544 @@
++++ b/cmd/msgvault/cmd/repair_attachments_local_test.go
+@@ -0,0 +1,720 @@
 +package cmd
 +
 +import (
 +	"bytes"
 +	"context"
++	"crypto/sha256"
 +	"encoding/base64"
++	"fmt"
 +	"io"
 +	"os"
 +	"path/filepath"
++	"strings"
 +	"testing"
 +	"time"
 +
@@ -579,13 +641,13 @@ index 0000000..f163d53
 +) int64 {
 +	t.Helper()
 +	require := require.New(t)
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	defer func() { require.NoError(st.Close()) }()
 +	require.NoError(st.InitSchema())
 +	source, err := st.GetOrCreateSource("gmail", "archive@example.com")
 +	require.NoError(err)
-+	conversationID, err := st.EnsureConversation(
++	conversationID, err := st.EnsureConversation(t.Context(),
 +		source.ID, "attachment-repair-thread", "Attachment repair")
 +	require.NoError(err)
 +	messageID, err := st.UpsertMessage(&store.Message{
@@ -630,7 +692,7 @@ index 0000000..f163d53
 +		write.Role = store.AttachmentRoleUnknown
 +		write.RoleSource = store.AttachmentRoleSourceUnknown
 +	}
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	defer func() { require.NoError(st.Close()) }()
 +	require.NoError(st.UpsertAttachmentRecordWithStats(t.Context(), messageID, write, true))
@@ -641,7 +703,7 @@ index 0000000..f163d53
 +func (f *attachmentRepairFixture) packBlob(t *testing.T, hash string) string {
 +	t.Helper()
 +	require := require.New(t)
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	defer func() { require.NoError(st.Close()) }()
 +	maintenance, err := newAttachmentMaintenance(
@@ -650,7 +712,7 @@ index 0000000..f163d53
 +	_, err = maintenance.pack(t.Context(), 0)
 +	require.NoError(err)
 +	require.NoError(maintenance.close())
-+	entry, err := st.GetAttachmentPackEntry(hash)
++	entry, err := st.GetAttachmentPackEntry(t.Context(), hash)
 +	require.NoError(err)
 +	require.NotNil(entry, "blob %s must be packed", hash)
 +	return filepath.Join(f.cfg.AttachmentsDir(), "packs",
@@ -662,7 +724,7 @@ index 0000000..f163d53
 +func (f *attachmentRepairFixture) blockPackIndexDeletes(t *testing.T) {
 +	t.Helper()
 +	require := require.New(t)
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	defer func() { require.NoError(st.Close()) }()
 +	_, err = st.DB().Exec(`
@@ -702,7 +764,7 @@ index 0000000..f163d53
 +func (f *attachmentRepairFixture) state(t *testing.T, messageID int64) attachmentRepairState {
 +	t.Helper()
 +	require := require.New(t)
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	defer func() { require.NoError(st.Close()) }()
 +
@@ -805,7 +867,7 @@ index 0000000..f163d53
 +	out, err := f.runResult(true)
 +	require.Error(err, "a blob that still cannot be read is a failure")
 +	assert.Contains(err.Error(), hash)
-+	assert.Contains(out, "Restored 0 attachment(s).")
++	assert.Contains(out, "Restored 0 attachment(s) in 0 message(s); 1 message(s) failed.")
 +	assert.Empty(f.state(t, messageID).contents)
 +}
 +
@@ -836,7 +898,7 @@ index 0000000..f163d53
 +func (f *attachmentRepairFixture) legacyIdentityMigrated(t *testing.T) bool {
 +	t.Helper()
 +	require := require.New(t)
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	defer func() { require.NoError(st.Close()) }()
 +	var count int
@@ -848,7 +910,7 @@ index 0000000..f163d53
 +
 +func (f *attachmentRepairFixture) buildCache(t *testing.T) {
 +	t.Helper()
-+	_, err := buildCache(f.cfg.DatabaseDSN(), f.cfg.AnalyticsDir(), true)
++	_, err := buildCache(t.Context(), f.cfg.DatabaseDSN(), f.cfg.AnalyticsDir(), true)
 +	require.NoError(t, err)
 +	require.False(t, f.cacheStale(), "a fresh build leaves the cache current")
 +}
@@ -878,7 +940,7 @@ index 0000000..f163d53
 +	f := newAttachmentRepairFixture(t)
 +	f.seedMessage(t, "old-schema", time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC))
 +	tableExists := func() bool {
-+		st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++		st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +		require.NoError(err)
 +		defer func() { require.NoError(st.Close()) }()
 +		var count int
@@ -886,7 +948,7 @@ index 0000000..f163d53
 +			WHERE type = 'table' AND name = 'attachment_pack_index'`).Scan(&count))
 +		return count > 0
 +	}
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	_, err = st.DB().Exec(`DROP TABLE attachment_pack_index`)
 +	require.NoError(err)
@@ -898,7 +960,7 @@ index 0000000..f163d53
 +	assert.False(tableExists(), "a dry run must not upgrade the schema")
 +}
 +
-+func TestRepairAttachmentsRefreshesCacheAfterACommittedRowThatStillFails(t *testing.T) {
++func TestRepairAttachmentsWritesNoRowWhileItsPackStaysUnreadable(t *testing.T) {
 +	assert := assert.New(t)
 +	require := require.New(t)
 +	f := newAttachmentRepairFixture(t)
@@ -911,13 +973,12 @@ index 0000000..f163d53
 +	f.blockPackIndexDeletes(t)
 +	messageID := f.seedMessage(t, "shares-dead-hash",
 +		time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC))
-+	f.buildCache(t)
 +
-+	_, err := f.runResult(true)
++	out, err := f.runResult(true)
 +	require.Error(err)
 +	assert.Contains(err.Error(), hash)
-+	assert.Equal(1, f.state(t, messageID).rows, "the row commits before verification")
-+	assert.False(f.cacheStale(), "a committed row must reach the analytics cache")
++	assert.Contains(out, "Restored 0 attachment(s) in 0 message(s); 1 message(s) failed.")
++	assert.Equal(0, f.state(t, messageID).rows, "a row that would serve an unreadable pack is not written")
 +}
 +
 +func TestRepairAttachmentsRetryFinishesAPendingCacheRefresh(t *testing.T) {
@@ -946,6 +1007,180 @@ index 0000000..f163d53
 +	}
 +}
 +
++// A selected remote (--remote or [remote].url) names another host's archive;
++// repairing this machine's copy instead would report success for the wrong
++// archive.
++func TestRepairAttachmentsRejectsRemoteMode(t *testing.T) {
++	f := newAttachmentRepairFixture(t)
++	lostID := f.seedMessage(t, "lost-attachment",
++		time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC))
++	f.cfg.Remote = config.RemoteConfig{URL: "http://127.0.0.1:9"}
++	for _, apply := range []bool{false, true} {
++		_, err := f.runResult(apply)
++		require.ErrorContains(t, err, "local-only")
++		require.ErrorContains(t, err, "--local")
++	}
++	assert.Equal(t, 0, f.state(t, lostID).rows, "the local archive must be left alone")
++
++	f.ctx = testInvocationContext(t.Context(), f.cfg, invocationOptions{useLocal: true})
++	f.run(t, true)
++	assert.Equal(t, 1, f.state(t, lostID).rows, "--local selects this machine's archive")
++}
++
++// attachmentRepairMultipartMIME builds a message with one attachment part per
++// name/content pair, in order.
++func attachmentRepairMultipartMIME(parts ...[2]string) []byte {
++	raw := "From: sender@example.com\r\n" +
++		"To: recipient@example.com\r\n" +
++		"Subject: Lost attachments\r\n" +
++		"Date: Tue, 1 Sep 2026 10:00:00 +0000\r\n" +
++		"MIME-Version: 1.0\r\n" +
++		"Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n" +
++		"--b1\r\nContent-Type: text/plain\r\n\r\nBody\r\n"
++	for _, part := range parts {
++		raw += "--b1\r\n" +
++			"Content-Type: application/octet-stream\r\n" +
++			"Content-Disposition: attachment; filename=\"" + part[0] + "\"\r\n" +
++			"Content-Transfer-Encoding: base64\r\n\r\n" +
++			base64.StdEncoding.EncodeToString([]byte(part[1])) + "\r\n"
++	}
++	return []byte(raw + "--b1--\r\n")
++}
++
++// Sync stores a Gmail message's expected MIME attachment count before every
++// file is saved. A message whose repair cannot finish keeps its rows and that
++// count, as repair-derived leaves them when its transaction fails.
++func TestRepairAttachmentsLeavesMessageUntouchedWhenOnePartFails(t *testing.T) {
++	if os.Geteuid() == 0 {
++		t.Skip("root ignores the read-only directory that makes one restore fail")
++	}
++	assert := assert.New(t)
++	require := require.New(t)
++	f := newAttachmentRepairFixture(t)
++	const kept, blocked = "first lost attachment", "second lost attachment"
++	keptHash := fmt.Sprintf("%x", sha256.Sum256([]byte(kept)))
++	blockedHash := fmt.Sprintf("%x", sha256.Sum256([]byte(blocked)))
++	require.NotEqual(keptHash[:2], blockedHash[:2], "each file needs its own shard")
++	messageID := f.seedMessageRaw(t, "two-lost",
++		time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC),
++		attachmentRepairMultipartMIME([2]string{"a.bin", kept}, [2]string{"b.bin", blocked}))
++	f.setAttachmentCount(t, messageID, 2)
++
++	shard := filepath.Join(f.cfg.AttachmentsDir(), blockedHash[:2])
++	require.NoError(os.MkdirAll(shard, 0o700))
++	require.NoError(os.Chmod(shard, 0o500))
++	t.Cleanup(func() { _ = os.Chmod(shard, 0o700) })
++
++	out, err := f.runResult(true)
++	require.Error(err, "the blocked file is a failure")
++	assert.Contains(out, "Restored 0 attachment(s) in 0 message(s); 1 message(s) failed.")
++	assert.Equal(0, f.state(t, messageID).rows, "no row of a failed message is written")
++	assert.Equal(2, f.attachmentCount(t, messageID), "a failed message keeps its count")
++
++	require.NoError(os.Chmod(shard, 0o700))
++	f.run(t, true)
++	assert.Equal(2, f.state(t, messageID).rows)
++	assert.Equal(2, f.attachmentCount(t, messageID))
++}
++
++// Sync never stores an empty part, and repair-derived recomputes the count
++// from the stored rows, so a finished repair drops the empty part from it.
++func TestRepairAttachmentsRecountsFromRowsAfterACompleteRepair(t *testing.T) {
++	assert := assert.New(t)
++	f := newAttachmentRepairFixture(t)
++	messageID := f.seedMessageRaw(t, "with-empty-part",
++		time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC),
++		attachmentRepairMultipartMIME([2]string{"a.bin", attachmentRepairContent}, [2]string{"empty.bin", ""}))
++	f.setAttachmentCount(t, messageID, 2)
++
++	f.run(t, true)
++	got := f.state(t, messageID)
++	assert.Equal(1, got.rows, "the empty part gets no row")
++	assert.Equal([]string{attachmentRepairContent}, got.contents)
++	assert.True(got.hasAttachments)
++	assert.Equal(1, f.attachmentCount(t, messageID))
++}
++
++// Deleting bad MIME rows leaves attachment_count alone; the next complete
++// repair of the message brings the count back to its rows.
++func TestRepairAttachmentsRecountsAfterBadRowsWereDeleted(t *testing.T) {
++	assert := assert.New(t)
++	require := require.New(t)
++	f := newAttachmentRepairFixture(t)
++	raw := attachmentRepairMultipartMIME(
++		[2]string{"a.bin", "first attachment"}, [2]string{"b.bin", "second attachment"})
++	messageID := f.seedMessageRaw(t, "bad-rows",
++		time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), raw)
++	parsed, err := mime.Parse(raw)
++	require.NoError(err)
++	require.Len(parsed.Attachments, 2)
++
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
++	require.NoError(err)
++	write, err := msgsync.StoreMIMEAttachment(f.cfg.AttachmentsDir(), &parsed.Attachments[0])
++	require.NoError(err)
++	require.NoError(st.UpsertAttachmentRecordWithStats(t.Context(), messageID, write, true))
++	for _, key := range []string{"bad-1", "bad-2"} {
++		bad := write
++		bad.SourcePartKey = key
++		require.NoError(st.UpsertAttachmentRecordWithStats(t.Context(), messageID, bad, true))
++	}
++	require.NoError(st.DeleteMIMEAttachmentsExceptContext(
++		t.Context(), messageID, []string{parsed.Attachments[0].PartKey}))
++	require.NoError(st.Close())
++	require.Equal(1, f.state(t, messageID).rows)
++	require.Equal(3, f.attachmentCount(t, messageID), "the delete leaves the count stale")
++
++	f.run(t, true)
++	assert.Equal(2, f.state(t, messageID).rows)
++	assert.Equal(2, f.attachmentCount(t, messageID))
++}
++
++// mime.Parse can return a message whose part lost its bytes; repair-derived
++// refuses such a message as inconclusive, and a run must not call it repaired.
++func TestRepairAttachmentsFailsOnIncompleteRawMIME(t *testing.T) {
++	assert := assert.New(t)
++	require := require.New(t)
++	f := newAttachmentRepairFixture(t)
++	encoded := base64.StdEncoding.EncodeToString([]byte(attachmentRepairContent))
++	raw := []byte(strings.Replace(string(attachmentRepairRawMIME()), encoded, "S", 1))
++	parsed, err := mime.Parse(raw)
++	require.NoError(err)
++	require.True(parsed.Incomplete, "the fixture must lose MIME content")
++	messageID := f.seedMessageRaw(t, "incomplete",
++		time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), raw)
++
++	for _, apply := range []bool{false, true} {
++		out, err := f.runResult(apply)
++		require.Error(err)
++		assert.Contains(err.Error(), "raw MIME could not be read or parsed")
++		assert.Contains(out, "Messages whose raw MIME could not be read or parsed: 1")
++	}
++	assert.Equal(0, f.state(t, messageID).rows)
++}
++
++func (f *attachmentRepairFixture) setAttachmentCount(t *testing.T, messageID int64, n int) {
++	t.Helper()
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
++	require.NoError(t, err)
++	defer func() { require.NoError(t, st.Close()) }()
++	_, err = st.DB().Exec(st.Rebind(
++		`UPDATE messages SET has_attachments = ?, attachment_count = ? WHERE id = ?`),
++		n > 0, n, messageID)
++	require.NoError(t, err)
++}
++
++func (f *attachmentRepairFixture) attachmentCount(t *testing.T, messageID int64) int {
++	t.Helper()
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
++	require.NoError(t, err)
++	defer func() { require.NoError(t, st.Close()) }()
++	var n int
++	require.NoError(t, st.DB().QueryRow(st.Rebind(
++		`SELECT COALESCE(attachment_count, 0) FROM messages WHERE id = ?`), messageID).Scan(&n))
++	return n
++}
++
 +func TestRepairAttachmentsRestoresBlobBehindDeadPack(t *testing.T) {
 +	assert := assert.New(t)
 +	require := require.New(t)
@@ -958,7 +1193,7 @@ index 0000000..f163d53
 +
 +	out, err := f.runResult(true)
 +	require.NoError(err)
-+	assert.Contains(out, "Restored 1 attachment(s).")
++	assert.Contains(out, "Restored 1 attachment(s) in 1 message(s); 0 message(s) failed.")
 +	got := f.state(t, messageID)
 +	assert.Equal(1, got.rows)
 +	assert.Equal([]string{attachmentRepairContent}, got.contents)
@@ -985,7 +1220,7 @@ index 0000000..f163d53
 +	require.NoError(err)
 +	require.NotEmpty(storagePath)
 +	role, roleSource := store.AttachmentRoleFromMIME(att.Disposition, att.IsInline, att.ContentID)
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	require.NoError(st.UpsertAttachmentRecordWithStats(t.Context(), messageID, store.AttachmentWrite{
 +		Filename:      att.Filename,
@@ -1004,7 +1239,7 @@ index 0000000..f163d53
 +
 +	out, err := f.runResult(true)
 +	require.NoError(err)
-+	assert.Contains(out, "Restored 1 attachment(s).")
++	assert.Contains(out, "Restored 1 attachment(s) in 1 message(s); 0 message(s) failed.")
 +	got := f.state(t, messageID)
 +	assert.Equal(1, got.rows)
 +	assert.Equal([]string{""}, got.contents)
@@ -1018,7 +1253,7 @@ index 0000000..f163d53
 +		time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC))
 +	badID := f.seedMessage(t, "unreadable-raw",
 +		time.Date(2026, 9, 2, 9, 0, 0, 0, time.UTC))
-+	st, err := store.OpenForTest(f.cfg.DatabaseDSN())
++	st, err := store.OpenForTest(t.Context(), f.cfg.DatabaseDSN())
 +	require.NoError(err)
 +	_, err = st.DB().Exec(st.Rebind(`UPDATE message_raw
 +		SET raw_data = ?, compression = 'zlib' WHERE message_id = ?`),
