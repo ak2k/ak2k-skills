@@ -83,7 +83,7 @@
     # ponytail: the code-minimalism skill and its diff review, which the
     # Ponytail cut points at. Nested inside prose-gate's skill output rather
     # than registered: ponytail's description claims every coding task.
-    ponytail.url = "github:DietrichGebert/ponytail/v5.3.3";
+    ponytail.url = "github:DietrichGebert/ponytail/v5.4.0";
     ponytail.flake = false;
   };
 
