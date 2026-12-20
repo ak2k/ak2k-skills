@@ -78,7 +78,7 @@
     humanizer.flake = false;
     # asd-ste100: controlled-English rewrite for --ste findings. Upstream cuts
     # no tags, so it is pinned by commit for Renovate's digest PRs.
-    asd-ste100.url = "github:danyuchn/asd-ste100-skill/c2e068569684c6504d759b037529a4d08ae70888";
+    asd-ste100.url = "github:danyuchn/asd-ste100-skill/d0840dcf1696a499e86b80a1f49af674b53f419c";
     asd-ste100.flake = false;
     # ponytail: the code-minimalism skill and its diff review, which the
     # Ponytail cut points at. Nested inside prose-gate's skill output rather
