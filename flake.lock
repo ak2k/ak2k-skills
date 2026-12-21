@@ -480,17 +480,17 @@
         "uv2nix": "uv2nix_2"
       },
       "locked": {
-        "lastModified": 1797566261,
-        "narHash": "sha256-h8B6+Uq55nj4e5IrdlQoB5Yj8i7f0dhroBz/VrE1pBc=",
+        "lastModified": 1797836137,
+        "narHash": "sha256-L8IxSepKsbMieYxBVP+572UR3p6rkX+esHm8WAKjpYA=",
         "owner": "ak2k",
         "repo": "surefetch",
-        "rev": "d1386a554e8727360f4a0714dbc3043f2d4bda85",
+        "rev": "dbf014fd34d4b627b72516f785a35749c5f64cc8",
         "type": "github"
       },
       "original": {
         "owner": "ak2k",
         "repo": "surefetch",
-        "rev": "d1386a554e8727360f4a0714dbc3043f2d4bda85",
+        "rev": "dbf014fd34d4b627b72516f785a35749c5f64cc8",
         "type": "github"
       }
     },
