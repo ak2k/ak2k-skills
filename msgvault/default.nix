@@ -19,7 +19,7 @@
 let
   # Renovate refreshes both hashes on every msgvault bump by running
   # `nix run .#msgvault-update-hashes` (see renovate.json).
-  webHash = "sha256-SVEc37MYwyLe1mDz52d3THOJhGnRG1eeT904VID3U2k=";
+  webHash = "sha256-Md4Q/DJRu/0sMIanuDaARfaLVEJ0ZV6UcMVx8/zupTA=";
   vendorHash = "sha256-P/CFLeath/MUCO2BLm+3W32sewNL7wLw2ailHDr2wvM=";
 
   # The web UI that `msgvault serve` embeds; without it the binary carries

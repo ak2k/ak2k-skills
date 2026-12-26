@@ -220,16 +220,16 @@
     "msgvault": {
       "flake": false,
       "locked": {
-        "lastModified": 1795125533,
-        "narHash": "sha256-p+trlw5xAEr0SDc3k5uup17R1kxOX9odOBClASKm0gQ=",
+        "lastModified": 1798034052,
+        "narHash": "sha256-1cnRpcVGoevS8jCuXY/SK5Psh0AECP12AJ+LZpurFEc=",
         "owner": "kenn-io",
         "repo": "msgvault",
-        "rev": "c6735b3d0e36aba7faf183ec0537d3a1732aaa00",
+        "rev": "ad49e24f7241302844a86a2c199131bf2fd5b942",
         "type": "github"
       },
       "original": {
         "owner": "kenn-io",
-        "ref": "v0.26.0",
+        "ref": "v0.29.0",
         "repo": "msgvault",
         "type": "github"
       }
