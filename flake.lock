@@ -340,16 +340,16 @@
         "uv2nix": "uv2nix"
       },
       "locked": {
-        "lastModified": 1792388605,
-        "narHash": "sha256-oQAAOXaRLbYD2ClhMrZcyinwR6LH42+SEmKf+FN2LkI=",
+        "lastModified": 1798254359,
+        "narHash": "sha256-BNkquy/ciPkxDuqYvJHOEKysc935DiakVeQEbfjbbUQ=",
         "owner": "ak2k",
         "repo": "pplx-agent-tools",
-        "rev": "7d6fbd6ea7d6125166cbdd03e26e502325b8806d",
+        "rev": "6e2b1c34918393b9b99355690ec9c64de8bb6ada",
         "type": "github"
       },
       "original": {
         "owner": "ak2k",
-        "ref": "v0.11.0",
+        "ref": "v0.11.1",
         "repo": "pplx-agent-tools",
         "type": "github"
       }
