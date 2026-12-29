@@ -62,7 +62,7 @@
     # closure pins its own, and overriding it risks the C-extension build.
     # Pinned by commit so Renovate opens a digest PR on each upstream merge; a bare branch URL
     # only moves in the weekly lock-file maintenance.
-    surefetch.url = "github:ak2k/surefetch/ab3b4561cc2cfaa3bc4af9ba993771504b160058";
+    surefetch.url = "github:ak2k/surefetch/989dbfb3ce8716b57e52b8ddf7e7a8cc793ae702";
 
     # vale-ai-tells — the ai-tells style packages prose-gate lints with. Each
     # release adds error-level rules, so a bump needs prose-gate's tuning pass
