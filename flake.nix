@@ -11,6 +11,7 @@
     # (Gmail, Drive, Calendar, Sheets, Docs, Chat, Slides, Forms, Tasks, etc.)
     # Pinned to a release tag so Renovate can track it via github-releases.
     googleworkspace-cli.url = "github:googleworkspace/cli/v0.22.5";
+    googleworkspace-cli.inputs.nixpkgs.follows = "nixpkgs";
 
     # msgvault — local email/chat archive (Gmail, IMAP, WhatsApp, MBOX,
     # Apple Mail) with DuckDB analytics + FTS5 + optional vector search +
@@ -314,6 +315,29 @@
                   done
                   touch $out
                 '';
+            }
+            // {
+              # On its own locked nixpkgs, gws would keep the glibc of the day
+              # upstream last updated its lock, and miss later security fixes.
+              gws-follows-nixpkgs =
+                let
+                  sourceOf = input: builtins.unsafeDiscardStringContext input.outPath;
+                in
+                pkgs.runCommand "gws-follows-nixpkgs"
+                  {
+                    ours = sourceOf nixpkgs;
+                    gws = sourceOf inputs.googleworkspace-cli.inputs.nixpkgs;
+                  }
+                  ''
+                    if [ "$gws" != "$ours" ]; then
+                      echo "ERROR: googleworkspace-cli does not use this flake's nixpkgs."
+                      echo "  googleworkspace-cli: $gws"
+                      echo "  this flake:          $ours"
+                      echo 'Set googleworkspace-cli.inputs.nixpkgs.follows = "nixpkgs" in flake.nix.'
+                      exit 1
+                    fi
+                    touch $out
+                  '';
             }
             // {
               # Drift guard: Renovate manages the `inputs.msgvault.url` tag and
