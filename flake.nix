@@ -11,6 +11,7 @@
     # (Gmail, Drive, Calendar, Sheets, Docs, Chat, Slides, Forms, Tasks, etc.)
     # Pinned to a release tag so Renovate can track it via github-releases.
     googleworkspace-cli.url = "github:googleworkspace/cli/v0.22.5";
+    googleworkspace-cli.inputs.nixpkgs.follows = "nixpkgs";
 
     # msgvault — local email/chat archive (Gmail, IMAP, WhatsApp, MBOX,
     # Apple Mail) with DuckDB analytics + FTS5 + optional vector search +
