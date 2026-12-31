@@ -316,6 +316,30 @@
                 '';
             }
             // {
+              # On its own locked nixpkgs, gws would keep the glibc and openssl
+              # of the day upstream last updated its lock, so their security
+              # fixes would never reach it.
+              gws-follows-nixpkgs =
+                let
+                  sourceOf = input: builtins.unsafeDiscardStringContext input.outPath;
+                in
+                pkgs.runCommand "gws-follows-nixpkgs"
+                  {
+                    ours = sourceOf nixpkgs;
+                    gws = sourceOf inputs.googleworkspace-cli.inputs.nixpkgs;
+                  }
+                  ''
+                    if [ "$gws" != "$ours" ]; then
+                      echo "ERROR: googleworkspace-cli does not use this flake's nixpkgs."
+                      echo "  googleworkspace-cli: $gws"
+                      echo "  this flake:          $ours"
+                      echo 'Set googleworkspace-cli.inputs.nixpkgs.follows = "nixpkgs" in flake.nix.'
+                      exit 1
+                    fi
+                    touch $out
+                  '';
+            }
+            // {
               # Drift guard: Renovate manages the `inputs.msgvault.url` tag and
               # the `msgvaultVersion` literal in lockstep via one custom-manager
               # entry. If they somehow desynchronise, the binary's reported
