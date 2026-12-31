@@ -317,9 +317,8 @@
                 '';
             }
             // {
-              # On its own locked nixpkgs, gws would keep the glibc and openssl
-              # of the day upstream last updated its lock, so their security
-              # fixes would never reach it.
+              # On its own locked nixpkgs, gws would keep the glibc of the day
+              # upstream last updated its lock, and miss later security fixes.
               gws-follows-nixpkgs =
                 let
                   sourceOf = input: builtins.unsafeDiscardStringContext input.outPath;
