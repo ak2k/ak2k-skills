@@ -19,8 +19,8 @@
 let
   # Renovate refreshes both hashes on every msgvault bump by running
   # `nix run .#msgvault-update-hashes` (see renovate.json).
-  webHash = "sha256-SVEc37MYwyLe1mDz52d3THOJhGnRG1eeT904VID3U2k=";
-  vendorHash = "sha256-P/CFLeath/MUCO2BLm+3W32sewNL7wLw2ailHDr2wvM=";
+  webHash = "sha256-Md4Q/DJRu/0sMIanuDaARfaLVEJ0ZV6UcMVx8/zupTA=";
+  vendorHash = "sha256-TXVS0MlyCQ+qkrW8AfyJkk2V7swHsYPSMcF0H22at54=";
 
   # The web UI that `msgvault serve` embeds; without it the binary carries
   # only a stub and answers 404 at `/`. Fixed-output so bun can fetch from
